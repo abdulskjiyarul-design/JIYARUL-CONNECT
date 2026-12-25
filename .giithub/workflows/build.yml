@@ -337,6 +337,13 @@ jobs:
           pip install pillow || pip install --break-system-packages pillow
           python3 patch.py
           printf '\nandroid.suppressUnsupportedCompileSdk=36\nkotlin.jvm.target.validation.mode=warning\n' >> app/android/gradle.properties
+          # Android lint crashes on JDK 17 (List.removeLast) and is not needed to build the APK
+          for f in app/android/build.gradle.kts app/android/build.gradle; do
+            if [ -f "$f" ]; then
+              printf '\nsubprojects {\n    tasks.matching { it.name.startsWith("lintVital") }.configureEach { enabled = false }\n}\n' >> "$f"
+              echo "lintVital disabled in $f"
+            fi
+          done
       - name: Get packages and patch plugins
         run: |
           cd app && flutter pub get && cd ..
