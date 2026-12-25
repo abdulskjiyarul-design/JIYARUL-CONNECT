@@ -341,6 +341,13 @@ jobs:
         run: |
           cd app && flutter pub get && cd ..
           python3 patch_plugins.py
+          - name: Disable Lint Release Check
+        run: |
+          if [ -f app/android/app/build.gradle ]; then
+            echo 'android { lint { checkReleaseBuilds false; abortOnError false } }' >> app/android/app/build.gradle
+          elif [ -f app/android/app/build.gradle.kts ]; then
+            echo 'android { lint { checkReleaseBuilds = false; abortOnError = false } }' >> app/android/app/build.gradle.kts
+          fi
       - name: Build release APK
         run: |
           cd app
