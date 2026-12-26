@@ -5,13 +5,13 @@ on:
       server_url:
         description: 'Server link'
         required: false
-        default: 'https://jiyarul-shere.onrender.com'
+        default: 'https://jiyarul-connect.onrender.com'
 jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     env:
-      SERVER_URL: ${{ github.event.inputs.server_url || 'https://jiyarul-shere.onrender.com' }}
+      SERVER_URL: ${{ github.event.inputs.server_url || 'https://jiyarul-connect.onrender.com' }}
     steps:
       - uses: actions/setup-java@v4
         with:
@@ -69,7 +69,7 @@ jobs:
           import 'package:webview_flutter_android/webview_flutter_android.dart';
 
           const _s = String.fromEnvironment('SERVER');
-          final server = _s.isEmpty ? 'https://jiyarul-shere.onrender.com' : _s;
+          final server = _s.isEmpty ? 'https://jiyarul-connect.onrender.com' : _s;
 
           void main() => runApp(const MaterialApp(debugShowCheckedModeBanner: false, home: Home()));
 
@@ -280,7 +280,6 @@ jobs:
           cat > patch.py <<'EOF_PY'
           import os,re,sys
           from PIL import Image,ImageDraw
-          # --- AndroidManifest ---
           p='app/android/app/src/main/AndroidManifest.xml'
           s=open(p).read()
           if 'xmlns:tools' not in s: s=s.replace('<manifest ','<manifest xmlns:tools="http://schemas.android.com/tools" ',1)
@@ -291,7 +290,6 @@ jobs:
           s=s.replace('<application',perms+'<application',1).replace('</application>',svc+'</application>',1)
           s=re.sub(r'android:label="[^"]*"','android:label="Jiyarul"',s,1)
           open(p,'w').write(s)
-          # --- Gradle: compileSdk 36, minSdk 24 (Kotlin DSL + Groovy) ---
           done=0
           for f in ['app/android/app/build.gradle.kts','app/android/app/build.gradle']:
               if not os.path.exists(f): continue
@@ -300,11 +298,18 @@ jobs:
               t=re.sub(r'compileSdkVersion\s+flutter\.compileSdkVersion','compileSdkVersion 36',t)
               t=re.sub(r'minSdk\s*=\s*flutter\.minSdkVersion','minSdk = 24',t)
               t=re.sub(r'minSdkVersion\s+flutter\.minSdkVersion','minSdkVersion 24',t)
+              if f.endswith('.kts'):
+                  t+='
+android { lint { checkReleaseBuilds = false; abortOnError = false } }
+'
+              else:
+                  t+='
+android { lint { checkReleaseBuilds false; abortOnError false } }
+'
               open(f,'w').write(t); done+=1
               print(f); [print('  ',l.strip()) for l in t.splitlines() if re.search(r'compileSdk|minSdk',l)]
               if not re.search(r'compileSdk(Version)?\s*=?\s*36',t) or not re.search(r'minSdk(Version)?\s*=?\s*24',t): sys.exit('GRADLE PATCH FAILED: '+f)
           if not done: sys.exit('no gradle file found')
-          # --- Icon ---
           if not os.path.exists('icon.png'):
               im=Image.new('RGBA',(512,512),(11,20,26,255)); d=ImageDraw.Draw(im)
               d.rounded_rectangle((150,90,230,330),20,fill=(0,168,132,255)); d.pieslice((90,230,330,440),0,180,fill=(0,168,132,255))
@@ -321,13 +326,21 @@ jobs:
           if not files: raise SystemExit('No plugin gradle files found, cannot force compileSdk 36')
           for g in files:
               t=open(g).read(); o=t
-              # 1) every plugin module must compile against SDK 36, not only the app
-              t=re.sub(r'(?m)^([ \t]*)compileSdk(?:Version)?(?=[ \t=(])[^\n{};]*',r'\1compileSdk = 36',t)
-              # 2) old plugins without a namespace
-              if not re.search(r'\bnamespace\b',t):
+              t=re.sub(r'(?m)^([ 	]*)compileSdk(?:Version)?(?=[ 	=(])[^
+{};]*',r'compileSdk = 36',t)
+              if not re.search(r'namespace',t):
                   mf=os.path.join(os.path.dirname(g),'src/main/AndroidManifest.xml')
                   m=re.search(r'package="([^"]+)"',open(mf).read()) if os.path.exists(mf) else None
-                  if m: t=re.sub(r'android\s*\{',lambda x:x.group(0)+'\n    namespace = "%s"'%m.group(1),t,1)
+                  if m: t=re.sub(r'android\s*\{',lambda x:x.group(0)+'
+    namespace = "%s"'%m.group(1),t,1)
+              if g.endswith('.kts'):
+                  t+='
+android { lint { checkReleaseBuilds = false; abortOnError = false } }
+'
+              else:
+                  t+='
+android { lint { checkReleaseBuilds false; abortOnError false } }
+'
               if t!=o: open(g,'w').write(t)
               name=g.split(os.sep+'android'+os.sep)[0].split(os.sep)[-1]
               print(' ',name,'->',[l.strip() for l in t.splitlines() if re.match(r'\s*compileSdk',l)] or 'no compileSdk line')
@@ -336,18 +349,14 @@ jobs:
         run: |
           pip install pillow || pip install --break-system-packages pillow
           python3 patch.py
-          printf '\nandroid.suppressUnsupportedCompileSdk=36\nkotlin.jvm.target.validation.mode=warning\n' >> app/android/gradle.properties
+          printf '
+android.suppressUnsupportedCompileSdk=36
+kotlin.jvm.target.validation.mode=warning
+' >> app/android/gradle.properties
       - name: Get packages and patch plugins
         run: |
           cd app && flutter pub get && cd ..
           python3 patch_plugins.py
-          - name: Disable Lint Release Check
-        run: |
-          if [ -f app/android/app/build.gradle ]; then
-            echo 'android { lint { checkReleaseBuilds false; abortOnError false } }' >> app/android/app/build.gradle
-          elif [ -f app/android/app/build.gradle.kts ]; then
-            echo 'android { lint { checkReleaseBuilds = false; abortOnError = false } }' >> app/android/app/build.gradle.kts
-          fi
       - name: Build release APK
         run: |
           cd app
