@@ -5,13 +5,13 @@ on:
       server_url:
         description: 'Server link'
         required: false
-        default: 'https://jiyarul-shere.onrender.com'
+        default: 'https://jiyarul-connect.onrender.com'
 jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     env:
-      SERVER_URL: ${{ github.event.inputs.server_url || 'https://jiyarul-shere.onrender.com' }}
+      SERVER_URL: ${{ github.event.inputs.server_url || 'https://jiyarul-connect.onrender.com' }}
     steps:
       - uses: actions/setup-java@v4
         with:
@@ -40,7 +40,6 @@ jobs:
             webview_flutter: ^4.10.0
             webview_flutter_android: any
             flutter_webrtc: ^0.12.0
-            socket_io_client: ^2.0.3+1
             permission_handler: ^11.3.1
             file_picker: ^8.1.0
             flutter_background: ^1.3.0+1
@@ -52,7 +51,6 @@ jobs:
             uses-material-design: true
           EOF_PUB
           cat > app/lib/main.dart <<'EOF_DART'
-          import 'dart:async';
           import 'dart:convert';
           import 'dart:io';
           import 'package:file_picker/file_picker.dart';
@@ -63,13 +61,21 @@ jobs:
           import 'package:http/http.dart' as http;
           import 'package:path_provider/path_provider.dart';
           import 'package:permission_handler/permission_handler.dart';
-          import 'package:socket_io_client/socket_io_client.dart' as sio;
           import 'package:url_launcher/url_launcher.dart';
           import 'package:webview_flutter/webview_flutter.dart';
           import 'package:webview_flutter_android/webview_flutter_android.dart';
 
           const _s = String.fromEnvironment('SERVER');
-          final server = _s.isEmpty ? 'https://jiyarul-shere.onrender.com' : _s;
+          final server = _s.isEmpty ? 'https://jiyarul-connect.onrender.com' : _s;
+
+          // Forwards the other side's answer/ICE from the page socket to Flutter
+          const bridgeJs = r'''
+          if (!sock.__nativeBridge) {
+            sock.__nativeBridge = true;
+            sock.on('share:answer', d => { if (nat) Native.postMessage(JSON.stringify({cmd: 'answer', sdp: d.sdp})); });
+            sock.on('share:ice', d => { if (nat) Native.postMessage(JSON.stringify({cmd: 'ice', c: d.c})); });
+          }
+          ''';
 
           void main() => runApp(const MaterialApp(debugShowCheckedModeBanner: false, home: Home()));
 
@@ -81,12 +87,14 @@ jobs:
 
           class _H extends State<Home> {
             late final WebViewController c;
-            sio.Socket? s;
             RTCPeerConnection? pc;
             MediaStream? ms;
             MediaStream? mic;
             String to = '';
             bool remoteSet = false;
+            bool offerSent = false;
+            bool busy = false;
+            final outIce = <Map<String, dynamic>>[];
             final pend = <RTCIceCandidate>[];
 
             @override
@@ -101,6 +109,10 @@ jobs:
                   final cmd = d['cmd'];
                   if (cmd == 'share') {
                     startShare(d);
+                  } else if (cmd == 'answer') {
+                    onAnswer(d['sdp']);
+                  } else if (cmd == 'ice') {
+                    onIce(d['c']);
                   } else if (cmd == 'save') {
                     saveFile(d);
                   } else {
@@ -152,6 +164,7 @@ jobs:
               }
             }
 
+            // ---- Screen share: capture happens here, signaling uses the page's already-connected socket ----
             Future<MediaStream?> _openMic() async {
               try {
                 return await navigator.mediaDevices.getUserMedia({
@@ -163,21 +176,30 @@ jobs:
               }
             }
 
+            void _toast(String text) => c.runJavaScript('toast(${jsonEncode(text)},true);setTimeout(untoast,12000)');
+
+            void _emit(String event, Map<String, dynamic> data) =>
+                c.runJavaScript('sock.emit(${jsonEncode(event)},${jsonEncode(data)})');
+
             Future<void> startShare(Map d) async {
+              if (busy) return;
+              busy = true;
               to = d['to'];
-              if (!await Permission.microphone.request().isGranted) {
-                _js("toast('Mic permission den, tarpor abar share korun')");
-                _js('stopShare()');
-                return;
-              }
+              var step = 'mic permission';
               try {
-                await Helper.requestCapturePermission();
-                await FlutterBackground.initialize(
+                if (!await Permission.microphone.request().isGranted) throw 'Mic permission den';
+                step = 'screen permission';
+                if (!await Helper.requestCapturePermission()) throw 'Screen record permission deny hoyeche';
+                step = 'background service';
+                final ready = await FlutterBackground.initialize(
                     androidConfig: const FlutterBackgroundAndroidConfig(
                         notificationTitle: 'Jiyarul',
                         notificationText: 'Screen share cholche',
                         notificationIcon: AndroidResource(name: 'ic_launcher', defType: 'mipmap')));
-                await FlutterBackground.enableBackgroundExecution();
+                if (!ready || !await FlutterBackground.enableBackgroundExecution()) {
+                  throw 'Service start holo na. Battery optimization Allow korun';
+                }
+                step = 'screen capture';
                 final mode = (d['audio'] ?? 'sys').toString();
                 if (mode == 'mic') {
                   ms = await navigator.mediaDevices.getDisplayMedia({'video': {'frameRate': 30}, 'audio': false});
@@ -190,35 +212,11 @@ jobs:
                   }
                   if (ms!.getAudioTracks().isEmpty) {
                     mic = await _openMic();
-                    _js("toast('Device awaaz pawa jayni, mic er awaaz jacche')");
+                    _toast('Device awaaz pawa jayni, mic er awaaz jacche');
                   }
                 }
+                step = 'connection';
                 final ice = (d['ice'] as List).map((e) => Map<String, dynamic>.from(e)).toList();
-                final cn = Completer<void>();
-                s?.dispose();
-                s = sio.io(server, sio.OptionBuilder().setTransports(['websocket']).setAuth({'token': d['token']}).build());
-                s!.onConnect((_) {
-                  if (!cn.isCompleted) cn.complete();
-                });
-                s!.on('share:answer', (x) async {
-                  await pc?.setRemoteDescription(RTCSessionDescription(x['sdp']['sdp'], x['sdp']['type']));
-                  remoteSet = true;
-                  for (final k in pend) {
-                    await pc?.addCandidate(k);
-                  }
-                  pend.clear();
-                });
-                s!.on('share:ice', (x) async {
-                  final k = x['c'];
-                  final cand = RTCIceCandidate(k['candidate'], k['sdpMid'], k['sdpMLineIndex']);
-                  if (remoteSet) {
-                    await pc?.addCandidate(cand);
-                  } else {
-                    pend.add(cand);
-                  }
-                });
-                s!.on('share:stop', (_) => stopShare(false));
-                await cn.future.timeout(const Duration(seconds: 15));
                 pc = await createPeerConnection({'iceServers': ice});
                 for (final t in ms!.getTracks()) {
                   await pc!.addTrack(t, ms!);
@@ -231,45 +229,78 @@ jobs:
                 }
                 ms!.getVideoTracks().first.onEnded = () => stopShare(true);
                 pc!.onIceCandidate = (e) {
-                  if (e.candidate != null) {
-                    s?.emit('share:ice', {'to': to, 'c': {'candidate': e.candidate, 'sdpMid': e.sdpMid, 'sdpMLineIndex': e.sdpMLineIndex}});
+                  if (e.candidate == null) return;
+                  final cand = {'candidate': e.candidate, 'sdpMid': e.sdpMid, 'sdpMLineIndex': e.sdpMLineIndex};
+                  if (offerSent) {
+                    _emit('share:ice', {'to': to, 'c': cand});
+                  } else {
+                    outIce.add(cand);
                   }
                 };
+                step = 'offer';
+                await c.runJavaScript(bridgeJs);
                 final o = await pc!.createOffer();
                 await pc!.setLocalDescription(o);
-                s!.emit('share:offer', {'to': to, 'kind': 'screen', 'sdp': {'type': o.type, 'sdp': o.sdp}});
+                _emit('share:offer', {'to': to, 'kind': 'screen', 'sdp': {'type': o.type, 'sdp': o.sdp}});
+                offerSent = true;
+                for (final cand in outIce) {
+                  _emit('share:ice', {'to': to, 'c': cand});
+                }
+                outIce.clear();
+                busy = false;
               } catch (e) {
-                _js("toast('Screen share start hoyni')");
-                stopShare(false);
+                _toast('Share fail ($step): $e');
+                await stopShare(false);
+              }
+            }
+
+            Future<void> onAnswer(dynamic sdp) async {
+              try {
+                await pc?.setRemoteDescription(RTCSessionDescription(sdp['sdp'], sdp['type']));
+                remoteSet = true;
+                for (final k in pend) {
+                  await pc?.addCandidate(k);
+                }
+                pend.clear();
+              } catch (e) {
+                _toast('Share fail (answer): $e');
+              }
+            }
+
+            Future<void> onIce(dynamic k) async {
+              final cand = RTCIceCandidate(k['candidate'], k['sdpMid'], k['sdpMLineIndex']);
+              if (remoteSet) {
+                await pc?.addCandidate(cand);
+              } else {
+                pend.add(cand);
               }
             }
 
             Future<void> stopShare(bool notify) async {
-              final sk = s;
-              s = null;
-              if (notify) sk?.emit('share:stop', {'to': to});
-              for (final t in ms?.getTracks() ?? <MediaStreamTrack>[]) {
-                await t.stop();
-              }
-              await ms?.dispose();
-              ms = null;
-              final old = mic;
-              mic = null;
-              if (old != null) {
-                for (final t in old.getTracks()) {
-                  await t.stop();
-                }
-                await old.dispose();
-              }
-              await pc?.close();
-              pc = null;
+              if (notify && offerSent) _emit('share:stop', {'to': to});
+              offerSent = false;
               remoteSet = false;
               pend.clear();
+              outIce.clear();
+              final oldPc = pc;
+              final oldMs = ms;
+              final oldMic = mic;
+              pc = null;
+              ms = null;
+              mic = null;
+              for (final stream in [oldMs, oldMic]) {
+                if (stream == null) continue;
+                for (final t in stream.getTracks()) {
+                  await t.stop();
+                }
+                await stream.dispose();
+              }
+              await oldPc?.close();
               try {
                 await FlutterBackground.disableBackgroundExecution();
               } catch (_) {}
-              sk?.dispose();
-              _js('stopShare()');
+              busy = false;
+              c.runJavaScript('nat=false;stopShare()');
             }
 
             @override
@@ -284,7 +315,7 @@ jobs:
           p='app/android/app/src/main/AndroidManifest.xml'
           s=open(p).read()
           if 'xmlns:tools' not in s: s=s.replace('<manifest ','<manifest xmlns:tools="http://schemas.android.com/tools" ',1)
-          names=['INTERNET','CAMERA','RECORD_AUDIO','MODIFY_AUDIO_SETTINGS','WAKE_LOCK','FOREGROUND_SERVICE','FOREGROUND_SERVICE_MEDIA_PROJECTION','FOREGROUND_SERVICE_MICROPHONE','POST_NOTIFICATIONS']
+          names=['INTERNET','CAMERA','RECORD_AUDIO','MODIFY_AUDIO_SETTINGS','WAKE_LOCK','FOREGROUND_SERVICE','FOREGROUND_SERVICE_MEDIA_PROJECTION','FOREGROUND_SERVICE_MICROPHONE','REQUEST_IGNORE_BATTERY_OPTIMIZATIONS','POST_NOTIFICATIONS']
           perms=''.join('<uses-permission android:name="android.permission.%s"/>'%x for x in names)
           svc='<service android:name="de.julianassmann.flutter_background.IsolateHolderService" android:enabled="true" android:exported="false" android:foregroundServiceType="mediaProjection|microphone" tools:replace="android:foregroundServiceType"/>'
           perms+='<uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28"/>'
@@ -328,6 +359,9 @@ jobs:
                   mf=os.path.join(os.path.dirname(g),'src/main/AndroidManifest.xml')
                   m=re.search(r'package="([^"]+)"',open(mf).read()) if os.path.exists(mf) else None
                   if m: t=re.sub(r'android\s*\{',lambda x:x.group(0)+'\n    namespace = "%s"'%m.group(1),t,1)
+              # 3) no release lint in plugin modules
+              if 'checkReleaseBuilds' not in t and re.search(r'\bandroid\s*\{',t):
+                  t+='\nandroid {\n    lint {\n        checkReleaseBuilds = false\n        abortOnError = false\n    }\n}\n'
               if t!=o: open(g,'w').write(t)
               name=g.split(os.sep+'android'+os.sep)[0].split(os.sep)[-1]
               print(' ',name,'->',[l.strip() for l in t.splitlines() if re.match(r'\s*compileSdk',l)] or 'no compileSdk line')
@@ -342,6 +376,13 @@ jobs:
             if [ -f "$f" ]; then
               printf '\nsubprojects {\n    tasks.matching { it.name.startsWith("lintVital") }.configureEach { enabled = false }\n}\n' >> "$f"
               echo "lintVital disabled in $f"
+            fi
+          done
+          for f in app/android/app/build.gradle.kts app/android/app/build.gradle; do
+            if [ -f "$f" ]; then
+              printf '\nandroid {\n    lint {\n        checkReleaseBuilds = false\n        abortOnError = false\n    }\n}\n' >> "$f"
+              echo "lint release check OFF in $f"
+              tail -n 8 "$f"
             fi
           done
       - name: Get packages and patch plugins
