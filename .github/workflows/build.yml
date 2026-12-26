@@ -299,13 +299,9 @@ jobs:
               t=re.sub(r'minSdk\s*=\s*flutter\.minSdkVersion','minSdk = 24',t)
               t=re.sub(r'minSdkVersion\s+flutter\.minSdkVersion','minSdkVersion 24',t)
               if f.endswith('.kts'):
-                  t+='
-android { lint { checkReleaseBuilds = false; abortOnError = false } }
-'
+                  t += chr(10) + 'android { lint { checkReleaseBuilds = false; abortOnError = false } }' + chr(10)
               else:
-                  t+='
-android { lint { checkReleaseBuilds false; abortOnError false } }
-'
+                  t += chr(10) + 'android { lint { checkReleaseBuilds false; abortOnError false } }' + chr(10)
               open(f,'w').write(t); done+=1
               print(f); [print('  ',l.strip()) for l in t.splitlines() if re.search(r'compileSdk|minSdk',l)]
               if not re.search(r'compileSdk(Version)?\s*=?\s*36',t) or not re.search(r'minSdk(Version)?\s*=?\s*24',t): sys.exit('GRADLE PATCH FAILED: '+f)
@@ -326,21 +322,15 @@ android { lint { checkReleaseBuilds false; abortOnError false } }
           if not files: raise SystemExit('No plugin gradle files found, cannot force compileSdk 36')
           for g in files:
               t=open(g).read(); o=t
-              t=re.sub(r'(?m)^([ 	]*)compileSdk(?:Version)?(?=[ 	=(])[^
-{};]*',r'compileSdk = 36',t)
-              if not re.search(r'namespace',t):
+              t=re.sub(r'(?m)^([ \t]*)compileSdk(?:Version)?(?=[ \t=(])[^\n{};]*',r'\1compileSdk = 36',t)
+              if not re.search(r'\bnamespace\b',t):
                   mf=os.path.join(os.path.dirname(g),'src/main/AndroidManifest.xml')
                   m=re.search(r'package="([^"]+)"',open(mf).read()) if os.path.exists(mf) else None
-                  if m: t=re.sub(r'android\s*\{',lambda x:x.group(0)+'
-    namespace = "%s"'%m.group(1),t,1)
+                  if m: t=re.sub(r'android\s*\{',lambda x:x.group(0)+'\n    namespace = "%s"'%m.group(1),t,1)
               if g.endswith('.kts'):
-                  t+='
-android { lint { checkReleaseBuilds = false; abortOnError = false } }
-'
+                  t += chr(10) + 'android { lint { checkReleaseBuilds = false; abortOnError = false } }' + chr(10)
               else:
-                  t+='
-android { lint { checkReleaseBuilds false; abortOnError false } }
-'
+                  t += chr(10) + 'android { lint { checkReleaseBuilds false; abortOnError false } }' + chr(10)
               if t!=o: open(g,'w').write(t)
               name=g.split(os.sep+'android'+os.sep)[0].split(os.sep)[-1]
               print(' ',name,'->',[l.strip() for l in t.splitlines() if re.match(r'\s*compileSdk',l)] or 'no compileSdk line')
@@ -349,10 +339,7 @@ android { lint { checkReleaseBuilds false; abortOnError false } }
         run: |
           pip install pillow || pip install --break-system-packages pillow
           python3 patch.py
-          printf '
-android.suppressUnsupportedCompileSdk=36
-kotlin.jvm.target.validation.mode=warning
-' >> app/android/gradle.properties
+          printf '\nandroid.suppressUnsupportedCompileSdk=36\nkotlin.jvm.target.validation.mode=warning\n' >> app/android/gradle.properties
       - name: Get packages and patch plugins
         run: |
           cd app && flutter pub get && cd ..
